@@ -1,142 +1,89 @@
-from google.adk.agents import Agent, SequentialAgent, LoopAgent
-from google.adk.tools import ToolContext
+"""In a loop: improve a product description until the reviewer approves it.
 
-GEMINI = 'gemini-2.5-flash'
+Try: "A backpack made from old sails"
+
+    writer -> reviewer -> check -> done
+                 ^          |
+                 |          v
+                 +------- editor
+
+The reviewer is a model and decides if the text is good. The check is normal
+code and decides what happens next, so the loop always ends.
+"""
+
+from google.adk import Agent, Event, Workflow
+from pydantic import BaseModel, Field
+
+MODEL = "gemini-3.5-flash-lite"
+MAX_REVIEWS = 3
 
 
-def exit_loop(tool_context: ToolContext):
-    """Call this function ONLY when the critique indicates no further changes are needed, signaling the iterative process should end."""
-    print(f"  [Tool Call] exit_loop triggered by {tool_context.agent_name}")
-    tool_context.actions.escalate = True
-    tool_context.actions.skip_summarization = True
-    # Return empty dict as tools should typically return JSON-serializable output
-    return {}
+class Review(BaseModel):
+    approved: bool = Field(description="True only if nothing needs to change")
+    feedback: str = Field(description="What to change, in one or two sentences")
 
-blog_agent = Agent(
-    model=GEMINI,
-    name='blog_agent',
-    description="""
-        The Blog Writer Agent is responsible for generating 
-        a high-quality, structured blog post based on a given topic or prompt. 
-        The agent focuses on clarity, logical flow, and reader engagement 
-        while maintaining factual correctness.
-    """,
-    instruction="""
-    You are an expert blog writer who produces engaging, well-structured blog articles for a broad audience.
-    Your responsibilities:
-        Understand the provided topic or prompt.
-        Create a structured blog post with the following format:
-        Title
-        Introduction
-        Multiple informative sections with headings
-        Examples or explanations when useful
-        Conclusion or summary
-        Write in a clear, engaging, and informative tone.
-        Ensure logical flow between sections.
-        Avoid unnecessary repetition.
-        Make the content easy to read and well organized.
-        Use formatting like headings, bullet points, or numbered lists when appropriate.
-    Output Requirements:
-        The output should include:
-            A clear title
-            Introduction
-            3–6 structured sections
-            A conclusion
-    """,
-    output_key="blog"
+
+def start(node_input: str):
+    """Reset the counter. Saved values stay for the whole chat, not one message."""
+    return Event(output=node_input, state={"reviews": 0})
+
+
+writer = Agent(
+    name="writer",
+    model=MODEL,
+    instruction=(
+        "Write a product description of about 60 words for the user's product. "
+        "Do not make up features."
+    ),
+    output_key="text",
 )
 
-critic_agent = Agent(
-    model=GEMINI,
-    name="critic_agent",
-    description="""
-    The Critic Agent evaluates the generated blog post 
-    and provides constructive feedback regarding quality, clarity, 
-    completeness, and correctness.
-    """,
-    instruction="""
-You are a professional editor and content critic responsible for reviewing blog articles and identifying weaknesses.
-Your responsibilities:
-    Carefully analyze the {blog} content.
-    Evaluate the {blog} on the following criteria:
-        Clarity
-        Structure
-        Depth of explanation
-        Logical flow
-        Grammar and language quality
-        Reader engagement
-    Identify issues such as:
-        Missing explanations
-        Poor structure
-        Repetition
-        Inaccurate information
-        Weak introduction or conclusion
-    Provide clear and actionable feedback.
-    Suggest specific improvements rather than vague criticism.
-    Output Requirements
-        Provide feedback in this structure:
-            Strengths: - ...
-            Issues Identified: - ...
-            Suggestions for Improvement: - ...
-    
-    Do not rewrite the blog, only critique it.
-
-    Available Tools:
-        "exit_loop":  this tool stops the loop
-    
-    Note: call exit_loop only if no review improvements needed
-
-""",
-output_key="critics_feedback",
-tools=[exit_loop]
+reviewer = Agent(
+    name="reviewer",
+    model=MODEL,
+    instruction=(
+        "You are given a product description. Approve it only if it says who the "
+        "product is for, names one clear benefit, and has no empty phrases such as "
+        '"high quality" or "perfect for everyone".'
+    ),
+    output_schema=Review,  # a clear yes or no, which code can check
 )
 
 
-rectifier_agent = Agent(
-    model=GEMINI,
-    name="rectifier_agent",
-    instruction="""
-    The Rectifier Agent improves the blog post by 
-    incorporating feedback from the Critic Agent. 
-    It refines the content while preserving the original intent.
-    """,
-    description="""
-    You are an expert editor tasked with revising and improving a blog article based on reviewer feedback.
-    Your responsibilities:
-    Review the original {blog} post.
-    Analyze the critic's {critics_feedback}.
-    Improve the blog by:
-    Fixing structural issues
-    Enhancing clarity
-    Expanding weak explanations
-    Correcting grammar
-    Improving flow and readability
-    Ensure the blog remains coherent and engaging.
-    Preserve useful parts of the original blog where appropriate.
-    Avoid introducing new inaccuracies.
-    Output Requirements
-        Produce the final improved blog post, including:
-        Title
-        Introduction
-        Well-structured sections
-        Conclusion
-    Do not include critique or comments, only the improved article.
-    """,
-    output_key="blog"
+# ADK fills in the arguments: node_input is the answer of the step before, and
+# any other name is looked up in the saved values.
+def check(node_input: Review, reviews: int):
+    reviews += 1
+    if node_input.approved:
+        return Event(message=f"Approved after {reviews} review(s).", route="done")
+    if reviews == MAX_REVIEWS:
+        return Event(message=f"Stopped after {reviews} reviews.", route="done")
+    return Event(output=node_input.feedback, route="improve", state={"reviews": reviews})
+
+
+# Saves under the same name as the writer, so {text} is always the latest version
+editor = Agent(
+    name="editor",
+    model=MODEL,
+    instruction=(
+        "You are given feedback on the product description below. Rewrite it so "
+        "that the feedback is solved. Do not make up features, not even if the "
+        "feedback asks for more detail. Answer with only the new description.\n\n"
+        "{text}"
+    ),
+    output_key="text",
 )
 
 
-loop_agent = LoopAgent(
-    name ="loop_agent",
-    description="Run the sub agents in loop",
-    sub_agents=[critic_agent, rectifier_agent],
-    max_iterations=5
+def show_result(text: str):
+    return Event(message=text)
+
+
+root_agent = Workflow(
+    name="description_workflow",
+    edges=[
+        ("START", start, writer, reviewer, check),
+        (check, {"improve": editor, "done": show_result}),
+        (editor, reviewer),  # back to the reviewer: this makes it a loop
+    ],
 )
-
-root_agent = SequentialAgent(
-    name="seq_agent",
-    description="Run the sub agents in sequence",
-    sub_agents=[blog_agent,loop_agent ]
-)
-
-

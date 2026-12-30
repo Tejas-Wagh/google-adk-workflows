@@ -1,93 +1,71 @@
-from google.adk.agents import Agent, ParallelAgent, SequentialAgent
+"""At the same time: plan a PC with two advisors, then add the other parts.
+
+Try: "A quiet PC for video editing, 90,000 rupees"
+
+             +-> cpu_advisor -+
+    START ---|                |-> join -> builder
+             +-> gpu_advisor -+
+
+The advisors do not need each other's answers, so they work at the same time.
+The builder needs both, so it waits.
+"""
+
+from google.adk import Agent, Event, Workflow
 from google.adk.tools import google_search
+from google.adk.workflow import JoinNode
 
+MODEL = "gemini-3.5-flash-lite"
 
-GEMINI = 'gemini-2.5-flash'
+# Without a search, the models and prices are out of date. Google Search needs a
+# Gemini key with billing turned on. To try this with a free key, use: TOOLS = []
+TOOLS = [google_search]
 
-cpu_advisor_agent = Agent(
-    model= GEMINI,
-    name='cpu_advisor_agent',
-    description='The CPU Advisor Agent recommends the best processor ' \
-    'based on the user’s needs such as gaming, creative work, ' \
-    'programming, or productivity. It evaluates CPU performance, ' \
-    'core/thread count, efficiency, and latest pricing in India using web search.',
-    instruction="" \
-    """Analyze the user's primary workload (gaming, creativity, work, mixed).
-    Use web search to find latest CPU models and prices in India.
-    Consider:
-    core/thread count
-    single-core vs multi-core performance
-    platform longevity
-    price-to-performance.
-    Recommend 2–3 CPU options (performance, balanced, budget).
-    Briefly explain why each CPU fits the user's needs.""",
-    output_key="cpu",
-    tools=[google_search]
+cpu_advisor = Agent(
+    name="cpu_advisor",
+    model=MODEL,
+    instruction=(
+        "Suggest two processors for the user's PC, a cheaper and a faster one. For "
+        "each, give the current price and one reason. Suggest nothing else."
+    ),
+    tools=TOOLS,
+)
+
+gpu_advisor = Agent(
+    name="gpu_advisor",
+    model=MODEL,
+    instruction=(
+        "Suggest two graphics cards for the user's PC, a cheaper and a faster one. "
+        "For each, give the current price and one reason. If the user does not need "
+        "one, say so. Suggest nothing else."
+    ),
+    tools=TOOLS,
+)
+
+# Waits for both advisors, then passes on their answers together
+join = JoinNode(name="join")
+
+builder = Agent(
+    name="builder",
+    model=MODEL,
+    instruction=(
+        "You are given suggestions for a processor and a graphics card. The user "
+        'asked for: "{request}"\n'
+        "Choose one of each. Then add a motherboard, memory, storage, power supply "
+        "and case that fit them. Answer with a table of parts and prices, and the "
+        "total. Say if the total is over the budget."
+    ),
+    tools=TOOLS,
 )
 
 
-gpu_advisor_agent = Agent(
-    model=GEMINI,
-    name="gpu_advisor_agent",
-    description="""
-    The GPU Advisor Agent suggests the most suitable graphics card for gaming, 
-    creative workloads, or GPU-accelerated tasks. It considers performance targets 
-    and current GPU prices in India.
-    """,
-    instruction="""
-    Identify the user's graphics requirements:
-    gaming resolution (1080p / 1440p / 4K)
-    video editing / 3D / AI
-    streaming.
-    Use web search to get latest GPU prices and performance tiers.
-    Consider:
-    VRAM
-    ray tracing capability
-    compute performance
-    power requirements.
-    Recommend 2–3 GPUs with short explanations.
-    """,
-    output_key="gpu",
-    tools=[google_search]
+def save_request(node_input: str):
+    """Keep the user's message, because the builder gets only the suggestions."""
+    return Event(output=node_input, state={"request": node_input})
+
+
+root_agent = Workflow(
+    name="pc_workflow",
+    edges=[
+        ("START", save_request, (cpu_advisor, gpu_advisor), join, builder),
+    ],
 )
-
-parallel_agent = ParallelAgent(
-    name="parallel_agent",
-    description="Runs cpu and gpu agents in parallel",
-    sub_agents=[cpu_advisor_agent, gpu_advisor_agent],
-)
-
-
-pheripheral_agent = Agent(
-    model=GEMINI,
-    name="pheripheral_agent",
-    description="""
-    The Peripheral Advisor Agent recommends supporting hardware and peripherals 
-    that improve the user’s workflow and complement the recommended CPU and GPU.
-    """,
-    instruction="""
-    Understand the user's usage scenario (gaming, creative work, office work).
-    Suggest suitable peripherals such as:
-    monitor
-    RAM
-    storage
-    keyboard and mouse
-    cooling solutions.
-    based on the {cpu} and {gpu} recommendation.
-    Use web search to estimate typical prices in India.
-    Ensure peripherals match the system performance level.
-    """,
-    tools=[google_search]
-)
-
-root_agent = SequentialAgent(
-    name="sequential_agent",
-    sub_agents=[parallel_agent, pheripheral_agent],
-    description="Run these agents in sequence"
-)
-
-
-
-
-
-
